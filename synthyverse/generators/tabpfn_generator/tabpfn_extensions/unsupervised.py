@@ -429,7 +429,9 @@ class TabPFNUnsupervisedModel(BaseEstimator):
                 if column_idx in self.categorical_features:
                     # Regression fallback for categories above the class limit.
                     y_fit = X_fit[:, column_idx]
-                    pred_sampled = pred_sampled.round().clamp(y_fit.min(), y_fit.max())
+                    pred_sampled = pred_sampled.round().clamp(
+                        y_fit.min().to(pred_sampled), y_fit.max().to(pred_sampled)
+                    )
             else:
                 # Convert numpy arrays to tensors if necessary before stacking
                 tensor_densities = [
@@ -530,7 +532,9 @@ class TabPFNUnsupervisedModel(BaseEstimator):
             if column_idx in self.categorical_features:
                 # Regression fallback for categories above the class limit.
                 y_fit = X_fit[:, column_idx]
-                pred_sampled = pred_sampled.round().clamp(y_fit.min(), y_fit.max())
+                pred_sampled = pred_sampled.round().clamp(
+                    y_fit.min().to(pred_sampled), y_fit.max().to(pred_sampled)
+                )
         else:
             pred_np = model.predict_proba(X_predict.numpy())
             # Proper tensor construction to avoid warnings
