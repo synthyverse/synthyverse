@@ -426,6 +426,10 @@ class TabPFNUnsupervisedModel(BaseEstimator):
                     ],
                 )
                 pred_sampled = densities[0]["criterion"].sample(pred_merged, t=t)
+                if column_idx in self.categorical_features:
+                    # Regression fallback for categories above the class limit.
+                    y_fit = X_fit[:, column_idx]
+                    pred_sampled = pred_sampled.round().clamp(y_fit.min(), y_fit.max())
             else:
                 # Convert numpy arrays to tensors if necessary before stacking
                 tensor_densities = [
@@ -523,6 +527,10 @@ class TabPFNUnsupervisedModel(BaseEstimator):
                 else torch.as_tensor(logits)
             )
             pred_sampled = pred["criterion"].sample(logits_tensor, t=t)
+            if column_idx in self.categorical_features:
+                # Regression fallback for categories above the class limit.
+                y_fit = X_fit[:, column_idx]
+                pred_sampled = pred_sampled.round().clamp(y_fit.min(), y_fit.max())
         else:
             pred_np = model.predict_proba(X_predict.numpy())
             # Proper tensor construction to avoid warnings
