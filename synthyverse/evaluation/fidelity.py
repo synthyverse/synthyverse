@@ -799,8 +799,9 @@ class Marginals(BaseMetric):
         random_state (int): Random seed for reproducibility. Default: 0.
 
     Outputs:
-        "marginals.<split>.<type>.<distance>.feature.<feature>" for each feature,
-        plus ".mean" and ".median" summaries, where <type> is "num" or "cat".
+        "marginals.<split>.<type>.<distance>.features" contains a list of
+        distances in input dataframe column order within each type ("num" or
+        "cat"), plus ".mean" and ".median" summaries.
 
     Example:
         >>> import pandas as pd
@@ -857,6 +858,7 @@ class Marginals(BaseMetric):
         sd = syn[real.columns].copy()
 
         numerical_features = [c for c in rd.columns if c not in self.discrete_features]
+        categorical_features = [c for c in rd.columns if c in self.discrete_features]
 
         dist_func = {
             "wsd": wsd,
@@ -878,25 +880,23 @@ class Marginals(BaseMetric):
         result = {}
         for kind, features, distances in (
             ("num", numerical_features, self.numerical_distances),
-            ("cat", self.discrete_features, self.categorical_distances),
+            ("cat", categorical_features, self.categorical_distances),
         ):
             for distance in distances:
-                scores = {}
+                values = []
                 for col in features:
                     if distance in ("jsd", "tvd", "kld"):
                         rd_dist, sd_dist = empirical_discrete_distribution(
                             rd_binned[col].to_numpy(), sd_binned[col].to_numpy()
                         )
-                        scores[col] = dist_func[distance](sd_dist, rd_dist)
+                        value = dist_func[distance](sd_dist, rd_dist)
                     else:
-                        scores[col] = dist_func[distance](
+                        value = dist_func[distance](
                             sd[col].to_numpy(), rd[col].to_numpy()
                         )
+                    values.append(float(value))
                 prefix = f"{kind}.{distance}"
-                result.update(
-                    {f"{prefix}.feature.{col}": float(v) for col, v in scores.items()}
-                )
-                values = list(scores.values())
+                result[f"{prefix}.features"] = values
                 result[f"{prefix}.mean"] = float(np.mean(values)) if values else np.nan
                 result[f"{prefix}.median"] = float(np.median(values)) if values else np.nan
 
@@ -940,8 +940,10 @@ class MarginalTails(BaseMetric):
         random_state (int): Random seed for reproducibility. Default: 0.
 
     Outputs:
-        "tails.<split>.<score>_q<q>.feature.<feature>", plus ".mean" and
-        ".median" summaries for each score (mass, quantiles, wsd) and quantile
+        "tails.<split>.<score>_q<q>.features" contains a list of scores in input
+        dataframe column order, excluding discrete and constant features,
+        plus ".mean" and ".median" summaries for each score (mass, quantiles,
+        wsd) and quantile
         level q, where <split> is
         "train" (training vs synthetic) or "test" (test vs synthetic data, only
         if X_test is given).
@@ -1002,13 +1004,6 @@ class MarginalTails(BaseMetric):
             for c in real.columns
             if c not in self.discrete_features and real[c].nunique() > 1
         ]
-        if len(numerical_features) == 0:
-            return {
-                f"{score}_q{q}.{summary}": np.nan
-                for q in (*self.lower_q, *self.upper_q)
-                for score in ("mass", "quantiles", "wsd")
-                for summary in ("mean", "median")
-            }
         return self._tail_scores(real[numerical_features], syn[numerical_features])
 
     def _tail_scores(self, rd: pd.DataFrame, sd: pd.DataFrame) -> dict:
@@ -1022,7 +1017,11 @@ class MarginalTails(BaseMetric):
             dict: Per-feature scores and their means and medians.
         """
         sides = [("lower", q) for q in self.lower_q] + [("upper", q) for q in self.upper_q]
-        per_feature = {}
+        per_feature = {
+            f"{name}_q{q}": {}
+            for _, q in sides
+            for name in ("mass", "quantiles", "wsd")
+        }
         for col in rd.columns:
             r = np.sort(rd[col].dropna().to_numpy(dtype=float))
             s = np.sort(sd[col].dropna().to_numpy(dtype=float))
@@ -1058,14 +1057,14 @@ class MarginalTails(BaseMetric):
                     scores["wsd"] = wasserstein_distance(s_ex, r_ex) / scale
 
                 for name, value in scores.items():
-                    per_feature.setdefault(f"{name}_q{q}", {})[col] = value
+                    per_feature[f"{name}_q{q}"][col] = float(value)
 
         result = {}
         for key, scores in per_feature.items():
-            result.update({f"{key}.feature.{col}": float(v) for col, v in scores.items()})
             values = list(scores.values())
-            result[f"{key}.mean"] = float(np.mean(values))
-            result[f"{key}.median"] = float(np.median(values))
+            result[f"{key}.features"] = values
+            result[f"{key}.mean"] = float(np.mean(values)) if values else np.nan
+            result[f"{key}.median"] = float(np.median(values)) if values else np.nan
         return result
 
 
