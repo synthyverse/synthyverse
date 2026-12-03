@@ -3,7 +3,7 @@
 import numpy as np
 import pandas as pd
 import os
-import re
+import json
 import warnings
 from collections import Counter
 from itertools import combinations
@@ -46,13 +46,6 @@ from .preprocessing import (
     fast_gower_transform,
     gower_like_transform,
 )
-
-
-def _metric_key_part(value) -> str:
-    text = str(value).strip().lower()
-    text = re.sub(r"[^a-z0-9]+", "_", text)
-    text = re.sub(r"_+", "_", text).strip("_")
-    return text or "none"
 
 
 class ClassifierTwoSampleTest(BaseMetric):
@@ -1776,14 +1769,29 @@ class NMI(BaseMetric):
 
 
 class DomainConstraint(BaseMetric):
-    """Evaluate boolean pandas expressions on real and synthetic data.
+    """Evaluate structured constraints on real, synthetic and optional test data.
 
     Args:
-        constraint_list (list): List of expressions accepted by DataFrame.eval.
+        constraint_list (list[dict]): Rules with an "lhs" list of conditions and
+            one "rhs" condition. Each condition is [column, operator, value];
+            supported operators are ==, !=, <, <=, >, >=. An empty lhs applies
+            the rhs to all rows. Values are native constants or {"column": name}
+            for column comparisons. None denotes an equality wildcard: lhs
+            wildcards define groups; with a wildcard rhs, each group must
+            follow its most frequent RHS value in the training data X.
         random_state (int): Random seed for reproducibility. Default: 0.
 
     Outputs:
-        Per-constraint real/synthetic truth rates and synthetic violation counts.
+        Per-constraint ``_confidence``, ``_lhs_support``, ``_lhs_coverage`` and
+        ``_n_violations`` for each supplied dataset. Confidence is the fraction
+        of evaluated LHS rows satisfying the RHS; it is NaN when no rows can
+        be evaluated. Coverage is LHS support divided by the dataset's row
+        count. Wildcard RHS mappings are learned once from X and used for
+        all datasets, including X_test. Ties use the first pandas mode.
+        ``_known_lhs_coverage`` is the fraction of applicable rows whose LHS
+        values occur in training. Unseen LHS values are excluded from both
+        confidence and violation counts, but included in LHS support.
+        Rule keys use JSON and are independent of rule and LHS condition order.
 
     Example:
         >>> import pandas as pd
@@ -1794,17 +1802,26 @@ class DomainConstraint(BaseMetric):
         >>> X_real = pd.DataFrame(...)
         >>> X_syn = pd.DataFrame(...)
         >>>
-        >>> # Define constraints as boolean DataFrame.eval expressions
+        >>> # Define unconditional, conditional and functional constraints
         >>> constraints = [
-        ...     "age >= 18",
-        ...     "systolic_bp > diastolic_bp",
+        ...     {"lhs": [], "rhs": ["age", ">=", 18]},
+        ...     {"lhs": [], "rhs": ["systolic_bp", ">", {"column": "diastolic_bp"}]},
+        ...     {"lhs": [["country", "==", "DE"]], "rhs": ["currency", "==", "EUR"]},
+        ...     {"lhs": [["postcode", "==", None]], "rhs": ["city", "==", None]},
         ... ]
         >>>
         >>> # Create metric
         >>> metric = DomainConstraint(constraint_list=constraints)
         >>>
         >>> # Evaluate
-        >>> results = metric.evaluate(X_real, X_syn)
+        >>> results = metric.evaluate(
+        ...     X_real, X_syn, discrete_features=["country", "currency", "postcode", "city"]
+        ... )
+
+        Load rules saved by detect_cfd.py with
+        ``DomainConstraint(constraint_list=json.load(file)["rules"])``.
+        Pass ``X_test=...`` and the categorical column names in
+        ``discrete_features=...`` to ``evaluate`` when applicable.
     """
 
     name = "domainconstraint"
@@ -1821,25 +1838,57 @@ class DomainConstraint(BaseMetric):
         discrete_features: list = None,
     ):
         result = {}
-        for index, constraint in enumerate(self.constraint_list):
-            sanitized_constraint = _metric_key_part(
-                str(constraint)
-                .replace(">=", "_gte_")
-                .replace("<=", "_lte_")
-                .replace("==", "_eq_")
-                .replace("!=", "_neq_")
-                .replace("=", "_eq_")
-                .replace(">", "_gt_")
-                .replace("<", "_lt_")
+        for constraint in self.constraint_list:
+            if any(value is None and op != "==" for _, op, value in constraint["lhs"] + [constraint["rhs"]]):
+                raise ValueError("Wildcards require the '==' operator.")
+            constraint_key = json.dumps(
+                {"lhs": sorted(constraint["lhs"], key=json.dumps), "rhs": constraint["rhs"]},
+                sort_keys=True,
             )
-            constraint_key = f"{index}_{sanitized_constraint}"
-            syn_constraint = X_syn.eval(constraint)
-            result[f"{self.name}.{constraint_key}_real"] = X.eval(constraint).mean()
-            result[f"{self.name}.{constraint_key}_syn"] = syn_constraint.mean()
-            result[f"{self.name}.{constraint_key}_syn_n_violations"] = int(
-                (~syn_constraint).sum()
-            )
+            rhs_column, _, rhs_value = constraint["rhs"]
+            groups = [col for col, _, value in constraint["lhs"] if value is None]
+            if rhs_value is None:
+                reference = self._matching_rows(X, constraint)
+                reference = (
+                    reference.groupby(groups, observed=True)[rhs_column].agg(lambda s: s.mode().iloc[0])
+                    if groups else reference[rhs_column].mode()
+                )
+            for name, table in (("real", X), ("syn", X_syn), ("test", X_test)):
+                if table is None:
+                    continue
+                subset = self._matching_rows(table, constraint)
+                key = f"{self.name}.{constraint_key}_{name}"
+                result[f"{key}_lhs_support"] = len(subset)
+                result[f"{key}_lhs_coverage"] = len(subset) / len(table)
+                if rhs_value is None:
+                    if groups:
+                        lhs_values = subset.set_index(groups).index
+                        known = lhs_values.isin(reference.index)
+                        expected = reference.reindex(lhs_values[known]).to_numpy()
+                    else:
+                        known = np.full(len(subset), not reference.empty, dtype=bool)
+                        expected = reference.iloc[0] if not reference.empty else None
+                    valid = subset.loc[known, rhs_column].eq(expected)
+                    result[f"{key}_known_lhs_coverage"] = float(pd.Series(known).mean())
+                else:
+                    valid = self._compare(subset, constraint["rhs"])
+                result[f"{key}_confidence"] = float(valid.mean())
+                result[f"{key}_n_violations"] = int((~valid).sum())
         return result
+
+    def _compare(self, table, condition):
+        column, op, value = condition
+        if isinstance(value, dict):
+            value = table[value["column"]]
+        method = {"==": "eq", "!=": "ne", "<": "lt", "<=": "le", ">": "gt", ">=": "ge"}[op]
+        return getattr(table[column], method)(value)
+
+    def _matching_rows(self, table, rule):
+        matches = pd.Series(True, index=table.index)
+        for condition in rule["lhs"]:
+            if condition[2] is not None:
+                matches &= self._compare(table, condition)
+        return table.loc[matches]
 
 
 class FeatureWisePlots(BaseMetric):
