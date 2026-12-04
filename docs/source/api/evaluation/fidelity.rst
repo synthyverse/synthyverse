@@ -10,6 +10,7 @@ Fidelity Metrics
    fidelity/prdc
    fidelity/shape_trend
    fidelity/marginals
+   fidelity/marginal_tails
    fidelity/correlations
    fidelity/arm
    fidelity/nmi
