@@ -1773,9 +1773,10 @@ class DomainConstraint(BaseMetric):
     Args:
         constraint_list (list[dict]): Rules with an "lhs" list of conditions and
             one "rhs" condition. Each condition is [column, operator, value];
-            supported operators are ==, !=, <, <=, >, >=. An empty lhs applies
+            supported operators are ==, !=, <, <=, >, >=, isna. An empty lhs applies
             the rhs to all rows. Values are native constants or {"column": name}
-            for column comparisons. None denotes an equality wildcard: lhs
+            for column comparisons. [column, "isna", None] matches missing
+            values. None with == denotes an equality wildcard: lhs
             wildcards define groups; with a wildcard rhs, each group must
             follow its most frequent RHS value in the training data X.
         random_state (int): Random seed for reproducibility. Default: 0.
@@ -1787,6 +1788,7 @@ class DomainConstraint(BaseMetric):
         be evaluated. Coverage is LHS support divided by the dataset's row
         count. Wildcard RHS mappings are learned once from X and used for
         all datasets, including X_test. Ties use the first pandas mode.
+        Missing values participate in wildcard groups and RHS modes.
         ``_known_lhs_coverage`` is the fraction of applicable rows whose LHS
         values occur in training. Unseen LHS values are excluded from both
         confidence and violation counts, but included in LHS support.
@@ -1806,6 +1808,7 @@ class DomainConstraint(BaseMetric):
         ...     {"lhs": [], "rhs": ["age", ">=", 18]},
         ...     {"lhs": [], "rhs": ["systolic_bp", ">", {"column": "diastolic_bp"}]},
         ...     {"lhs": [["country", "==", "DE"]], "rhs": ["currency", "==", "EUR"]},
+        ...     {"lhs": [["country", "isna", None]], "rhs": ["currency", "isna", None]},
         ...     {"lhs": [["postcode", "==", None]], "rhs": ["city", "==", None]},
         ... ]
         >>>
@@ -1838,19 +1841,20 @@ class DomainConstraint(BaseMetric):
     ):
         result = {}
         for constraint in self.constraint_list:
-            if any(value is None and op != "==" for _, op, value in constraint["lhs"] + [constraint["rhs"]]):
-                raise ValueError("Wildcards require the '==' operator.")
+            if any(value is None and op not in ("==", "isna") for _, op, value in constraint["lhs"] + [constraint["rhs"]]):
+                raise ValueError("None requires the '==' or 'isna' operator.")
             constraint_key = json.dumps(
                 {"lhs": sorted(constraint["lhs"], key=json.dumps), "rhs": constraint["rhs"]},
                 sort_keys=True,
             )
-            rhs_column, _, rhs_value = constraint["rhs"]
-            groups = [col for col, _, value in constraint["lhs"] if value is None]
-            if rhs_value is None:
+            rhs_column, rhs_op, rhs_value = constraint["rhs"]
+            rhs_wildcard = rhs_op == "==" and rhs_value is None
+            groups = [col for col, op, value in constraint["lhs"] if op == "==" and value is None]
+            if rhs_wildcard:
                 reference = self._matching_rows(X, constraint)
                 reference = (
-                    reference.groupby(groups, observed=True)[rhs_column].agg(lambda s: s.mode().iloc[0])
-                    if groups else reference[rhs_column].mode()
+                    reference.groupby(groups, observed=True, dropna=False)[rhs_column].agg(lambda s: s.mode(dropna=False).iloc[0])
+                    if groups else reference[rhs_column].mode(dropna=False)
                 )
             for name, table in (("real", X), ("syn", X_syn), ("test", X_test)):
                 if table is None:
@@ -1859,7 +1863,7 @@ class DomainConstraint(BaseMetric):
                 key = f"{self.name}.{constraint_key}_{name}"
                 result[f"{key}_lhs_support"] = len(subset)
                 result[f"{key}_lhs_coverage"] = len(subset) / len(table)
-                if rhs_value is None:
+                if rhs_wildcard:
                     if groups:
                         lhs_values = subset.set_index(groups).index
                         known = lhs_values.isin(reference.index)
@@ -1867,7 +1871,8 @@ class DomainConstraint(BaseMetric):
                     else:
                         known = np.full(len(subset), not reference.empty, dtype=bool)
                         expected = reference.iloc[0] if not reference.empty else None
-                    valid = subset.loc[known, rhs_column].eq(expected)
+                    actual = subset.loc[known, rhs_column]
+                    valid = actual.eq(expected).fillna(False) | (actual.isna() & pd.isna(expected))
                     result[f"{key}_known_lhs_coverage"] = float(pd.Series(known).mean())
                 else:
                     valid = self._compare(subset, constraint["rhs"])
@@ -1877,15 +1882,17 @@ class DomainConstraint(BaseMetric):
 
     def _compare(self, table, condition):
         column, op, value = condition
+        if op == "isna":
+            return table[column].isna()
         if isinstance(value, dict):
             value = table[value["column"]]
         method = {"==": "eq", "!=": "ne", "<": "lt", "<=": "le", ">": "gt", ">=": "ge"}[op]
-        return getattr(table[column], method)(value)
+        return getattr(table[column], method)(value).fillna(False)
 
     def _matching_rows(self, table, rule):
         matches = pd.Series(True, index=table.index)
         for condition in rule["lhs"]:
-            if condition[2] is not None:
+            if condition[1] != "==" or condition[2] is not None:
                 matches &= self._compare(table, condition)
         return table.loc[matches]
 
