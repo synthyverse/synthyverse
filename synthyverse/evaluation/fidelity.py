@@ -904,9 +904,9 @@ class Marginals(BaseMetric):
 
 
 class MarginalTails(BaseMetric):
-    """Evaluates the tails of univariate distributions of numerical features.
+    """Evaluates the tails of univariate distributions.
 
-    For each numerical feature, the tails are defined by quantiles of the
+    Numerical features. For each numerical feature, the tails are defined by quantiles of the
     real reference data (lower_q and upper_q). Lower tails contain values <= the
     cutoff, upper tails values >= the cutoff. Three scores are computed per
     quantile level:
@@ -922,12 +922,40 @@ class MarginalTails(BaseMetric):
       from that dataset's own cutoff. It compares the shape of the tails
       independently of their location and mass, and is never empty.
 
-    Scores are returned per feature, with means and medians over numerical features.
-    Discrete features and features that are constant in the real reference data are
-    ignored. If a score cannot be computed for any feature, its summaries are NaN.
+    Numerical scores are returned per feature, with means and medians over
+    numerical features. Features that are constant in the real reference data
+    are ignored. If a score cannot be computed for any feature, its summaries
+    are NaN.
+
+    Categorical features. For each discrete feature, the tail T is the set of
+    categories c with real frequency P(c) <= cat_q. Missing values count as a
+    category; categories that occur only in the synthetic data are never in
+    the tail. With P and S the real and synthetic frequencies, three scores
+    are computed:
+
+    - mass: absolute difference between real and synthetic data in the
+      share of rows in the tail, |P(T) - S(T)|, as for numerical features.
+    - tvd: total variation distance between P and S restricted to T.
+    - jsd: Jensen-Shannon distance (base 2, in [0, 1]; the square root of
+      the divergence, as in Marginals) between P and S restricted to T.
+
+    For tvd and jsd, P and S are renormalized to the tail, so they measure
+    whether the generator reproduces the relative frequencies among the rare
+    categories, independent of the total tail mass. If the synthetic data
+    contains no tail category at all, mass is P(T) and tvd and jsd are 1
+    (their maximum).
+
+    mass requires at least one tail category, tvd and jsd at least two.
+    Otherwise a feature's score is NaN and the feature is excluded from that
+    score's mean and median. The NaN stand-ins keep the per-feature lists
+    aligned with the discrete features in input column order. The number of
+    features each score is defined for is reported as
+    "cat.<score>.n_features", since it varies across datasets.
+
     The "train" split uses training data as the real reference; the "test"
-    split uses test data. Each split uses its reference quantiles and standard
-    deviations.
+    split uses test data. Each split uses its reference quantiles, standard
+    deviations and category frequencies. The "test" scores show how far the
+    synthetic tails are from held-out real data.
 
     Lower scores indicate better fidelity of the generated tails.
 
@@ -937,16 +965,25 @@ class MarginalTails(BaseMetric):
         upper_q (tuple[float]): Quantile levels in (0, 1) defining the upper
             tails. May be empty, but not together with lower_q. The numbers of
             lower and upper levels need not match. Default: (0.95,).
+        cat_q (float): Frequency threshold in (0, 1) defining the tail of
+            categorical features: categories with real frequency <= cat_q.
+            Default: 0.05.
         random_state (int): Random seed for reproducibility. Default: 0.
 
     Outputs:
         "tails.<split>.<score>_q<q>.features" contains a list of scores in input
         dataframe column order, excluding discrete and constant features,
-        plus ".mean" and ".median" summaries for each score (mass, quantiles,
-        wsd) and quantile
-        level q, where <split> is
-        "train" (training vs synthetic) or "test" (test vs synthetic data, only
-        if X_test is given).
+        plus ".mean" and ".median" summaries for each numerical score (mass,
+        quantiles, wsd) and quantile level q.
+        "tails.<split>.cat.<score>.features" contains a list of scores for the
+        discrete features in input dataframe column order (NaN where the
+        score is undefined), plus ".mean" and ".median" summaries and
+        ".n_features" (number of features the score is defined for) for each
+        categorical score (mass, tvd, jsd).
+        "tails.<split>.cat.tail_size.features" lists the number of tail
+        categories per discrete feature.
+        <split> is "train" (training vs synthetic) or "test" (test vs
+        synthetic data, only if X_test is given).
 
     Example:
         >>> import pandas as pd
@@ -959,7 +996,7 @@ class MarginalTails(BaseMetric):
         >>> discrete_features = ["category_col"]
         >>>
         >>> # Create metric
-        >>> metric = MarginalTails(lower_q=(0.01, 0.05), upper_q=(0.95,))
+        >>> metric = MarginalTails(lower_q=(0.01, 0.05), upper_q=(0.95,), cat_q=0.05)
         >>>
         >>> # Evaluate
         >>> results = metric.evaluate(X=X_train, X_syn=X_syn, X_test=X_test, discrete_features=discrete_features)
@@ -967,15 +1004,24 @@ class MarginalTails(BaseMetric):
 
     name = "tails"
 
-    def __init__(self, lower_q: tuple[float] = (0.05,), upper_q: tuple[float] = (0.95,), random_state: int = 0):
+    def __init__(
+        self,
+        lower_q: tuple[float] = (0.05,),
+        upper_q: tuple[float] = (0.95,),
+        cat_q: float = 0.05,
+        random_state: int = 0,
+    ):
         super().__init__(random_state=random_state)
         for name, qs in (("lower_q", lower_q), ("upper_q", upper_q)):
             if any(not 0 < q < 1 for q in qs):
                 raise ValueError(f"{name} values must be in (0, 1).")
         if not (len(lower_q) or len(upper_q)):
             raise ValueError("At least one of lower_q and upper_q must be non-empty.")
+        if not 0 < cat_q < 1:
+            raise ValueError("cat_q must be in (0, 1).")
         self.lower_q = lower_q
         self.upper_q = upper_q
+        self.cat_q = cat_q
 
     def _evaluate(
             self,
@@ -1004,7 +1050,71 @@ class MarginalTails(BaseMetric):
             for c in real.columns
             if c not in self.discrete_features and real[c].nunique() > 1
         ]
-        return self._tail_scores(real[numerical_features], syn[numerical_features])
+        result = self._tail_scores(real[numerical_features], syn[numerical_features])
+
+        categorical_features = [c for c in real.columns if c in self.discrete_features]
+        result.update(
+            self._categorical_tail_scores(
+                real[categorical_features], syn[categorical_features]
+            )
+        )
+        return result
+
+    def _categorical_tail_scores(self, rd: pd.DataFrame, sd: pd.DataFrame) -> dict:
+        """Per-feature mass, tvd and jsd of the tail of categorical features.
+
+        The tail of a feature holds the categories with frequency <= cat_q in
+        rd, the real reference (training or test) data. sd is the synthetic
+        data it is compared to. mass is the absolute difference between the
+        real and synthetic share of rows in the tail. For tvd and jsd, both
+        distributions are renormalized to the tail; if sd contains no tail
+        category, both are 1. mass needs at least one tail category, tvd and
+        jsd at least two. Otherwise the scores are NaN, which keeps the lists
+        aligned with rd's columns, and are excluded from the summaries.
+
+        Returns:
+            dict: Per-feature scores and tail sizes in rd's column order, and
+            for each score the mean, median and number of features over which
+            it is defined.
+        """
+        scores = {"mass": [], "tvd": [], "jsd": []}
+        tail_sizes = []
+        for col in rd.columns:
+            p = rd[col].value_counts(normalize=True, dropna=False)
+            p = p[p > 0]  # unused levels of pandas categorical dtypes
+            s = sd[col].value_counts(normalize=True, dropna=False)
+            tail = p.index[p.to_numpy() <= self.cat_q]
+            tail_sizes.append(len(tail))
+
+            mass_score, tvd_score, jsd_score = np.nan, np.nan, np.nan
+            if len(tail) >= 1:
+                p_tail = p.reindex(tail).to_numpy(dtype=float)
+                s_tail = s.reindex(tail, fill_value=0.0).to_numpy(dtype=float)
+                mass_score = abs(p_tail.sum() - s_tail.sum())
+            if len(tail) >= 2:
+                if s_tail.sum() > 0:
+                    p_tail = p_tail / p_tail.sum()
+                    s_tail = s_tail / s_tail.sum()
+                    tvd_score = tvd(p_tail, s_tail)
+                    jsd_score = js_robust(p_tail, s_tail)
+                else:
+                    # the generator dropped the entire tail: maximal distance
+                    tvd_score, jsd_score = 1.0, 1.0
+            scores["mass"].append(float(mass_score))
+            scores["tvd"].append(float(tvd_score))
+            scores["jsd"].append(float(jsd_score))
+
+        result = {}
+        for score, values in scores.items():
+            eligible = [v for v in values if not np.isnan(v)]
+            result[f"cat.{score}.features"] = values
+            result[f"cat.{score}.mean"] = float(np.mean(eligible)) if eligible else np.nan
+            result[f"cat.{score}.median"] = (
+                float(np.median(eligible)) if eligible else np.nan
+            )
+            result[f"cat.{score}.n_features"] = len(eligible)
+        result["cat.tail_size.features"] = tail_sizes
+        return result
 
     def _tail_scores(self, rd: pd.DataFrame, sd: pd.DataFrame) -> dict:
         """Per-feature tail scores: mass, quantiles and wsd for each quantile level.
