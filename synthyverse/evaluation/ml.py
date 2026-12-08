@@ -7,7 +7,7 @@ import torch
 import pandas as pd
 import xgboost as xgb
 import sdm
-from sklearn.compose import ColumnTransformer
+from sklearn.compose import ColumnTransformer, TransformedTargetRegressor
 from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
 from sklearn.linear_model import ElasticNet, LogisticRegression
 from sklearn.metrics import (
@@ -366,7 +366,7 @@ def _uses_xgboost_early_stopping(model_name, model_params):
 
 def _fit_target(y_train, y_test, y_val, task):
     if task == "regression":
-        return {"encoder": StandardScaler(), "score_task": task}
+        return {"score_task": task}
 
     model_encoder = LabelEncoder().fit(y_train)
     score_encoder = LabelEncoder().fit(pd.concat([y_train, y_test], ignore_index=True))
@@ -394,11 +394,10 @@ def _transform_features(
 
 def _transform_target(y_train, y_test, y_val, task, target):
     if task == "regression":
-        encoder = target["encoder"]
         return (
-            encoder.fit_transform(y_train.to_frame()).ravel(),
-            encoder.transform(y_test.to_frame()).ravel(),
-            None if y_val is None else encoder.transform(y_val.to_frame()).ravel(),
+            y_train.to_numpy(),
+            y_test.to_numpy(),
+            None if y_val is None else y_val.to_numpy(),
         )
 
     return (
@@ -670,7 +669,10 @@ def build_ml_model(
         raise ValueError(f"Model {model_name} not supported")
 
     defaults.update(model_params)
-    return model(**defaults)
+    model = model(**defaults)
+    if task == "regression" and model_name in ["linearregression", "svm"]:
+        model = TransformedTargetRegressor(regressor=model, transformer=StandardScaler())
+    return model
 
 
 def get_preprocessors(model_name: str):
