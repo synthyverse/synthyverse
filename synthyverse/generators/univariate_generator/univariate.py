@@ -6,11 +6,11 @@ from sklearn.preprocessing import KBinsDiscretizer
 
 
 class UnivariateGenerator(BaseGenerator):
-    """Univariate baseline generator for tabular synthetic data.
+    """Generate synthetic tabular data by sampling each column independently.
 
-    Generates each feature independently. Categorical features are
-    sampled from the observed empirical distribution. Numerical features are sampled
-    uniformly from the range of the real data.
+    Sample categorical values by their observed frequencies. For numerical
+    values, choose a quantile bin by its observed frequency, then sample
+    uniformly within it.
 
     Example:
         >>> import pandas as pd

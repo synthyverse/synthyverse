@@ -177,6 +177,11 @@ def ml_task(
     X_val: pd.DataFrame = None,
     y_val: pd.Series = None,
 ):
+    """Fit and evaluate a model on a train/test split.
+
+    For Kumo, model_params may include max_context_rows, a positive integer
+    cap on the training context. Classification sampling is stratified.
+    """
     X_train = X_train.copy().reset_index(drop=True)
     X_test = X_test.copy().reset_index(drop=True)
     X_val = X_val.copy().reset_index(drop=True) if X_val is not None else None
@@ -197,6 +202,14 @@ def ml_task(
     has_validation_data = (X_val is not None) and (y_val is not None)
 
     model_params = {} if model_params is None else model_params.copy()
+
+    max_context_rows = None
+    if model_name == "tfm":
+        max_context_rows = model_params.pop("max_context_rows", None)
+        if max_context_rows is not None and (
+            type(max_context_rows) is not int or max_context_rows < 1
+        ):
+            raise ValueError("max_context_rows must be a positive integer.")
 
     if task != "regression" and y_train.nunique() == 1:
         return _constant_classification_result(y_train, y_test, score_fns)
@@ -230,6 +243,15 @@ def ml_task(
     if model_name == "xgboost":
         _maybe_enable_xgboost_gpu(model_params, *X_train.shape)
     if model_name == "tfm":
+        if max_context_rows is not None and len(X_train) > max_context_rows:
+            X_train, _, y_train, _ = train_test_split(
+                X_train,
+                y_train,
+                train_size=max_context_rows,
+                random_state=random_state,
+                stratify=y_train if task != "regression" else None,
+            )
+
         device = "cuda" if torch.cuda.is_available() else "cpu"
         model_params["device"] = device
 
