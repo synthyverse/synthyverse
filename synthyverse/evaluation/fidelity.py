@@ -16,6 +16,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import seaborn as sns
+from joblib import Parallel, cpu_count, delayed
 from sklearn.metrics import mutual_info_score
 from sklearn.model_selection import train_test_split
 
@@ -46,6 +47,17 @@ from .preprocessing import (
     fast_gower_transform,
     gower_like_transform,
 )
+
+
+def _map_with_threads(func, args, n_jobs: int, n_tasks: int) -> list:
+    if n_jobs < 0:
+        n_jobs = max(1, cpu_count() + 1 + n_jobs)
+    n_jobs = min(n_jobs, n_tasks)
+    if n_jobs <= 1:
+        return [func(*task) for task in args]
+    return Parallel(n_jobs=n_jobs, backend="threading")(
+        delayed(func)(*task) for task in args
+    )
 
 
 class ClassifierTwoSampleTest(BaseMetric):
@@ -797,6 +809,10 @@ class Marginals(BaseMetric):
         n_bins_numerical (int): Number of equal-width bins used when discretizing
             numerical features for jsd/tvd/kld. Must be >= 2. Default: 20.
         random_state (int): Random seed for reproducibility. Default: 0.
+        n_jobs (int): Number of joblib workers for scoring columns. The
+            default of 1 runs serially. Negative values follow joblib
+            conventions, with -1 using all available CPUs. The worker count
+            is capped at the number of columns.
 
     Outputs:
         "marginals.<split>.<type>.<distance>.features" contains a list of
@@ -828,11 +844,15 @@ class Marginals(BaseMetric):
         self,
         n_bins_numerical: int = 20,
         random_state: int = 0,
+        n_jobs: int = 1,
     ):
         super().__init__(random_state=random_state)
         self.n_bins_numerical = int(n_bins_numerical)
         if self.n_bins_numerical < 2:
             raise ValueError("n_bins_numerical must be >= 2")
+        self.n_jobs = n_jobs
+        if self.n_jobs == 0:
+            raise ValueError("n_jobs must be nonzero")
 
     def _evaluate(
         self,
@@ -841,24 +861,25 @@ class Marginals(BaseMetric):
         X_test: pd.DataFrame = None,
         discrete_features: list = None,
     ):
-        self.discrete_features = discrete_features
-        self._bin_reference = X
         result = {}
         splits = [("train", X, X_syn)]
         if X_test is not None:
             splits.append(("test", X_test, X_syn))
 
         for split, real, syn in splits:
-            scores = self._evaluate_split(real, syn)
+            scores = self._evaluate_split(real, syn, X, discrete_features)
             result.update({f"{self.name}.{split}.{k}": v for k, v in scores.items()})
         return result
 
-    def _evaluate_split(self, real: pd.DataFrame, syn: pd.DataFrame) -> dict:
-        rd = real.copy()
-        sd = syn[real.columns].copy()
-
-        numerical_features = [c for c in rd.columns if c not in self.discrete_features]
-        categorical_features = [c for c in rd.columns if c in self.discrete_features]
+    def _evaluate_split(
+        self,
+        real: pd.DataFrame,
+        syn: pd.DataFrame,
+        bin_reference: pd.DataFrame,
+        discrete_features: list,
+    ) -> dict:
+        numerical_features = [c for c in real.columns if c not in discrete_features]
+        categorical_features = [c for c in real.columns if c in discrete_features]
 
         dist_func = {
             "wsd": wsd,
@@ -868,33 +889,56 @@ class Marginals(BaseMetric):
             "tvd": tvd,
         }
 
-        rd_binned, sd_binned = bin_numerical_columns(
-            rd,
-            sd,
-            numerical_features,
-            min(len(self._bin_reference), self.n_bins_numerical),
-            skip_constant=True,
-            fit_data=self._bin_reference,
-        )
+        rd_binned, sd_binned = real, syn
+        if numerical_features:
+            rd_binned, sd_binned = bin_numerical_columns(
+                real,
+                syn,
+                numerical_features,
+                min(len(bin_reference), self.n_bins_numerical),
+                skip_constant=True,
+                fit_data=bin_reference,
+            )
 
-        result = {}
-        for kind, features, distances in (
+        def score_column(real_values, syn_values, binned_real, binned_syn, distances):
+            rd_dist, sd_dist = empirical_discrete_distribution(binned_real, binned_syn)
+            scores = {}
+            for distance in distances:
+                if distance in ("jsd", "tvd", "kld"):
+                    value = dist_func[distance](sd_dist, rd_dist)
+                else:
+                    value = dist_func[distance](syn_values, real_values)
+                scores[distance] = float(value)
+            return scores
+
+        groups = (
             ("num", numerical_features, self.numerical_distances),
             ("cat", categorical_features, self.categorical_distances),
-        ):
+        )
+        column_distances = {
+            col: distances
+            for _, features, distances in groups
+            for col in features
+        }
+        column_args = (
+            (
+                real[col].to_numpy() if col not in discrete_features else None,
+                syn[col].to_numpy() if col not in discrete_features else None,
+                rd_binned[col].to_numpy(),
+                sd_binned[col].to_numpy(),
+                distances,
+            )
+            for col, distances in column_distances.items()
+        )
+        column_scores = _map_with_threads(
+            score_column, column_args, self.n_jobs, len(column_distances)
+        )
+        scores_by_column = dict(zip(column_distances, column_scores))
+
+        result = {}
+        for kind, features, distances in groups:
             for distance in distances:
-                values = []
-                for col in features:
-                    if distance in ("jsd", "tvd", "kld"):
-                        rd_dist, sd_dist = empirical_discrete_distribution(
-                            rd_binned[col].to_numpy(), sd_binned[col].to_numpy()
-                        )
-                        value = dist_func[distance](sd_dist, rd_dist)
-                    else:
-                        value = dist_func[distance](
-                            sd[col].to_numpy(), rd[col].to_numpy()
-                        )
-                    values.append(float(value))
+                values = [scores_by_column[col][distance] for col in features]
                 prefix = f"{kind}.{distance}"
                 result[f"{prefix}.features"] = values
                 result[f"{prefix}.mean"] = float(np.mean(values)) if values else np.nan
@@ -969,6 +1013,10 @@ class MarginalTails(BaseMetric):
             categorical features: categories with real frequency <= cat_q.
             Default: 0.05.
         random_state (int): Random seed for reproducibility. Default: 0.
+        n_jobs (int): Number of joblib workers for numerical tail scores. The
+            default of 1 runs serially. Negative values follow joblib
+            conventions. The worker count is capped at the number of
+            eligible numerical columns.
 
     Outputs:
         "tails.<split>.<score>_q<q>.features" contains a list of scores in input
@@ -1010,6 +1058,7 @@ class MarginalTails(BaseMetric):
         upper_q: tuple[float] = (0.95,),
         cat_q: float = 0.05,
         random_state: int = 0,
+        n_jobs: int = 1,
     ):
         super().__init__(random_state=random_state)
         for name, qs in (("lower_q", lower_q), ("upper_q", upper_q)):
@@ -1022,37 +1071,51 @@ class MarginalTails(BaseMetric):
         self.lower_q = lower_q
         self.upper_q = upper_q
         self.cat_q = cat_q
+        self.n_jobs = n_jobs
+        if self.n_jobs == 0:
+            raise ValueError("n_jobs must be nonzero")
 
     def _evaluate(
-            self,
-            X: pd.DataFrame,
-            X_syn: pd.DataFrame,
-            X_test: pd.DataFrame = None,
-            discrete_features: list = None,
-        ):
-        self.discrete_features = discrete_features
+        self,
+        X: pd.DataFrame,
+        X_syn: pd.DataFrame,
+        X_test: pd.DataFrame = None,
+        discrete_features: list = None,
+    ):
         result = {}
-        # train: training vs synthetic data
-        # test: test vs synthetic data
         splits = [("train", X, X_syn)]
         if X_test is not None:
             splits.append(("test", X_test, X_syn))
 
         for split, real, syn in splits:
-            scores = self._evaluate_split(real, syn)
+            scores = self._evaluate_split(real, syn, discrete_features)
             result.update({f"{self.name}.{split}.{k}": v for k, v in scores.items()})
         return result
 
-    def _evaluate_split(self, real: pd.DataFrame, syn: pd.DataFrame) -> dict:
+    def _evaluate_split(
+        self, real: pd.DataFrame, syn: pd.DataFrame, discrete_features: list
+    ) -> dict:
         # tails are undefined for constant features in the real reference data
         numerical_features = [
             c
             for c in real.columns
-            if c not in self.discrete_features and real[c].nunique() > 1
+            if c not in discrete_features and real[c].nunique() > 1
         ]
-        result = self._tail_scores(real[numerical_features], syn[numerical_features])
+        sides = [("lower", q) for q in self.lower_q] + [("upper", q) for q in self.upper_q]
+        column_args = ((real[col], syn[col], sides) for col in numerical_features)
+        column_scores = _map_with_threads(
+            self._score_column, column_args, self.n_jobs, len(numerical_features)
+        )
 
-        categorical_features = [c for c in real.columns if c in self.discrete_features]
+        result = {}
+        for _, q in sides:
+            for name in ("mass", "quantiles", "wsd"):
+                key = f"{name}_q{q}"
+                values = [scores.get(key, np.nan) for scores in column_scores]
+                result[f"{key}.features"] = values
+                result[f"{key}.mean"] = float(np.mean(values)) if values else np.nan
+                result[f"{key}.median"] = float(np.median(values)) if values else np.nan
+        categorical_features = [c for c in real.columns if c in discrete_features]
         result.update(
             self._categorical_tail_scores(
                 real[categorical_features], syn[categorical_features]
@@ -1116,66 +1179,36 @@ class MarginalTails(BaseMetric):
         result["cat.tail_size.features"] = tail_sizes
         return result
 
-    def _tail_scores(self, rd: pd.DataFrame, sd: pd.DataFrame) -> dict:
-        """Per-feature tail scores: mass, quantiles and wsd for each quantile level.
+    @staticmethod
+    def _score_column(real: pd.Series, syn: pd.Series, sides: list) -> dict:
+        s = np.sort(syn.dropna().to_numpy(dtype=float))
+        if s.size == 0:
+            return {}
 
-        Cutoffs are quantiles of rd, the real reference (training or test) data.
-        sd is the synthetic data it is compared to. Scores that cannot be
-        computed for a feature are NaN, which makes the summaries over features NaN.
+        r = np.sort(real.dropna().to_numpy(dtype=float))
+        scale = r.std()
+        scores = {}
+        for side, q in sides:
+            cut = np.quantile(r, q)
+            syn_cut = np.quantile(s, q)
+            # Mass uses the real cutoff. Wasserstein uses each dataset's own cutoff.
+            if side == "lower":
+                r_n = np.searchsorted(r, cut, side="right")
+                s_n = np.searchsorted(s, cut, side="right")
+                s_own_n = np.searchsorted(s, syn_cut, side="right")
+                r_ex = cut - r[:r_n]
+                s_ex = syn_cut - s[:s_own_n]
+            else:
+                r_n = len(r) - np.searchsorted(r, cut, side="left")
+                s_n = len(s) - np.searchsorted(s, cut, side="left")
+                s_own_n = len(s) - np.searchsorted(s, syn_cut, side="left")
+                r_ex = r[len(r) - r_n:] - cut
+                s_ex = s[len(s) - s_own_n:] - syn_cut
 
-        Returns:
-            dict: Per-feature scores and their means and medians.
-        """
-        sides = [("lower", q) for q in self.lower_q] + [("upper", q) for q in self.upper_q]
-        per_feature = {
-            f"{name}_q{q}": {}
-            for _, q in sides
-            for name in ("mass", "quantiles", "wsd")
-        }
-        for col in rd.columns:
-            r = np.sort(rd[col].dropna().to_numpy(dtype=float))
-            s = np.sort(sd[col].dropna().to_numpy(dtype=float))
-
-            # scale for quantiles and wsd: real std (> 0, constant features are filtered)
-            scale = r.std()
-            valid = len(s) > 0
-
-            for side, q in sides:
-                scores = {"mass": np.nan, "quantiles": np.nan, "wsd": np.nan}
-                if valid:
-                    cut = np.quantile(r, q)  # real cutoff
-                    syn_cut = np.quantile(s, q)  # cutoff of the compared data
-
-                    # tails at the real cutoff (mass) and at each dataset's own
-                    # cutoff (wsd). Excesses are distances from the own cutoff.
-                    if side == "lower":
-                        r_n = np.searchsorted(r, cut, side="right")  # X <= cut
-                        s_n = np.searchsorted(s, cut, side="right")
-                        s_own_n = np.searchsorted(s, syn_cut, side="right")
-                        r_ex = cut - r[:r_n]
-                        s_ex = syn_cut - s[:s_own_n]
-                    else:
-                        r_n = len(r) - np.searchsorted(r, cut, side="left")  # X >= cut
-                        s_n = len(s) - np.searchsorted(s, cut, side="left")
-                        s_own_n = len(s) - np.searchsorted(s, syn_cut, side="left")
-                        r_ex = r[len(r) - r_n:] - cut
-                        s_ex = s[len(s) - s_own_n:] - syn_cut
-
-                    scores["mass"] = abs(r_n / len(r) - s_n / len(s))
-                    scores["quantiles"] = abs(cut - syn_cut) / scale
-                    # tails are never empty: each cutoff is a quantile of its data
-                    scores["wsd"] = wasserstein_distance(s_ex, r_ex) / scale
-
-                for name, value in scores.items():
-                    per_feature[f"{name}_q{q}"][col] = float(value)
-
-        result = {}
-        for key, scores in per_feature.items():
-            values = list(scores.values())
-            result[f"{key}.features"] = values
-            result[f"{key}.mean"] = float(np.mean(values)) if values else np.nan
-            result[f"{key}.median"] = float(np.median(values)) if values else np.nan
-        return result
+            scores[f"mass_q{q}"] = float(abs(r_n / len(r) - s_n / len(s)))
+            scores[f"quantiles_q{q}"] = float(abs(cut - syn_cut) / scale)
+            scores[f"wsd_q{q}"] = float(wasserstein_distance(s_ex, r_ex) / scale)
+        return scores
 
 
 class Correlations(BaseMetric):
@@ -1758,6 +1791,10 @@ class NMI(BaseMetric):
         n_bins_numerical (int): Number of equal-width bins used when discretizing
             numerical features. Must be >= 2. Default: 20.
         random_state (int): Random seed for reproducibility. Default: 0.
+        n_jobs (int): Number of joblib workers for scoring feature pairs. The
+            default of 1 runs serially. Negative values follow joblib
+            conventions. The worker count is capped at the number of features
+            with pairs to score.
 
     Outputs:
         "nmi.<split>.weighted" and "nmi.<split>.unweighted".
@@ -1788,11 +1825,15 @@ class NMI(BaseMetric):
         self,
         n_bins_numerical: int = 20,
         random_state: int = 0,
+        n_jobs: int = 1,
     ):
         super().__init__(random_state=random_state)
         self.n_bins_numerical = int(n_bins_numerical)
         if self.n_bins_numerical < 2:
             raise ValueError("n_bins_numerical must be >= 2")
+        self.n_jobs = n_jobs
+        if self.n_jobs == 0:
+            raise ValueError("n_jobs must be nonzero")
 
     def _evaluate(
         self,
@@ -1801,48 +1842,34 @@ class NMI(BaseMetric):
         X_test: pd.DataFrame = None,
         discrete_features: list = None,
     ):
-        self.discrete_features = discrete_features
-        self._bin_reference = X
         result = {}
         splits = [("train", X, X_syn)]
         if X_test is not None:
             splits.append(("test", X_test, X_syn))
 
         for split, real, syn in splits:
-            scores = self._evaluate_split(real, syn)
+            scores = self._evaluate_split(real, syn, X, discrete_features)
             result.update({f"{self.name}.{split}.{k}": v for k, v in scores.items()})
         return result
 
-    def _evaluate_split(self, real: pd.DataFrame, syn: pd.DataFrame) -> dict:
-        rd = real.copy()
-        sd = syn[real.columns].copy()
-
-        cols = rd.columns.tolist()
-        if len(cols) < 2:
+    def _evaluate_split(
+        self,
+        real: pd.DataFrame,
+        syn: pd.DataFrame,
+        bin_reference: pd.DataFrame,
+        discrete_features: list,
+    ) -> dict:
+        n_features = len(real.columns)
+        if n_features < 2:
             return {"weighted": np.nan, "unweighted": np.nan}
 
-        numerical_features = [c for c in cols if c not in self.discrete_features]
-
-        if numerical_features:
-            rd, sd = bin_numerical_columns(
-                rd,
-                sd,
-                numerical_features,
-                min(len(self._bin_reference), self.n_bins_numerical),
-                fit_data=self._bin_reference,
-            )
-
-        scores = []
-        weights = []
-        for i, ci in enumerate(cols):
-            for cj in cols[i + 1 :]:
-                nmi_rd = self._nmi(rd[ci], rd[cj])
-                nmi_sd = self._nmi(sd[ci], sd[cj])
-                scores.append(1.0 - abs(nmi_rd - nmi_sd))
-                weights.append(abs(nmi_rd + nmi_sd))
-
-        scores = np.array(scores)
-        weights = np.array(weights)
+        rd, sd = self._encode_split(real, syn, bin_reference, discrete_features)
+        n_groups = n_features - 1
+        group_args = ((i, rd, sd) for i in range(n_groups))
+        scores, weights = np.concatenate(
+            _map_with_threads(self._score_pairs, group_args, self.n_jobs, n_groups),
+            axis=1,
+        )
         unweighted = float(np.mean(scores))
         weight_sum = weights.sum()
         if weight_sum == 0.0:
@@ -1852,12 +1879,48 @@ class NMI(BaseMetric):
 
         return {"weighted": weighted, "unweighted": unweighted}
 
-    def _nmi(self, s1: pd.Series, s2: pd.Series) -> float:
-        x = self._to_codes(s1)
-        y = self._to_codes(s2)
+    def _encode_split(
+        self,
+        real: pd.DataFrame,
+        syn: pd.DataFrame,
+        bin_reference: pd.DataFrame,
+        discrete_features: list,
+    ):
+        numerical_features = [c for c in real.columns if c not in discrete_features]
+        if numerical_features:
+            real, syn = bin_numerical_columns(
+                real,
+                syn,
+                numerical_features,
+                min(len(bin_reference), self.n_bins_numerical),
+                fit_data=bin_reference,
+            )
 
-        h_x = self._entropy(x)
-        h_y = self._entropy(y)
+        return self._encode_columns(real), self._encode_columns(syn)
+
+    def _encode_columns(self, data: pd.DataFrame) -> list[tuple[np.ndarray, float]]:
+        codes = (self._to_codes(data[col]) for col in data.columns)
+        return [(column, self._entropy(column)) for column in codes]
+
+    def _score_pairs(
+        self,
+        i: int,
+        real: list[tuple[np.ndarray, float]],
+        syn: list[tuple[np.ndarray, float]],
+    ) -> np.ndarray:
+        result = np.empty((2, len(real) - i - 1))
+        scores, weights = result
+        for offset, j in enumerate(range(i + 1, len(real))):
+            nmi_real = self._nmi(real[i], real[j])
+            nmi_syn = self._nmi(syn[i], syn[j])
+            scores[offset] = 1.0 - abs(nmi_real - nmi_syn)
+            weights[offset] = abs(nmi_real + nmi_syn)
+        return result
+
+    @staticmethod
+    def _nmi(first: tuple[np.ndarray, float], second: tuple[np.ndarray, float]) -> float:
+        x, h_x = first
+        y, h_y = second
         denom = np.sqrt(h_x * h_y)
         if denom == 0.0:
             return 0.0
@@ -1870,9 +1933,10 @@ class NMI(BaseMetric):
 
     def _entropy(self, x: np.ndarray) -> float:
         counts = np.bincount(x[x >= 0])
-        if counts.sum() == 0:
+        total = counts.sum()
+        if total == 0:
             return 0.0
-        p = counts / counts.sum()
+        p = counts / total
         p = p[p > 0]
         return float(-(p * np.log(p)).sum())
 
