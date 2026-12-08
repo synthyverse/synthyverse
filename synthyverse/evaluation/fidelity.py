@@ -1008,9 +1008,8 @@ class MarginalTails(BaseMetric):
         self,
         lower_q: tuple[float] = (0.05,),
         upper_q: tuple[float] = (0.95,),
-        random_state: int = 0,
-        *,
         cat_q: float = 0.05,
+        random_state: int = 0,
     ):
         super().__init__(random_state=random_state)
         for name, qs in (("lower_q", lower_q), ("upper_q", upper_q)):
