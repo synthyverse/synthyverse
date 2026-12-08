@@ -197,6 +197,16 @@ def ml_task(
     has_validation_data = (X_val is not None) and (y_val is not None)
 
     model_params = {} if model_params is None else model_params.copy()
+    if model_name == "tfm":
+        max_context_rows = model_params.pop("max_context_rows", None)
+        if max_context_rows is not None and len(X_train) > max_context_rows:
+            X_train, _, y_train, _ = train_test_split(
+                X_train,
+                y_train,
+                train_size=max_context_rows,
+                random_state=random_state,
+                stratify=y_train if task != "regression" else None,
+            )
 
     if task != "regression" and y_train.nunique() == 1:
         return _constant_classification_result(y_train, y_test, score_fns)
