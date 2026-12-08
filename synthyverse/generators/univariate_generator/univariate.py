@@ -9,8 +9,8 @@ class UnivariateGenerator(BaseGenerator):
     """Univariate baseline generator for tabular synthetic data.
 
     Generates each feature independently. Categorical features are
-    sampled from the observed empirical distribution. Numerical features are sampled
-    uniformly from the range of the real data.
+    sampled from the observed empirical distribution. For each numerical feature,
+    choose a quantile bin based on its observed frequency, then sample uniformly within it.
 
     Example:
         >>> import pandas as pd
