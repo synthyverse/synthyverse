@@ -1,5 +1,6 @@
 import json
 import warnings
+from contextlib import nullcontext
 from functools import lru_cache
 
 import numpy as np
@@ -239,9 +240,21 @@ def ml_task(
     )
     if model_name == "xgboost":
         _maybe_enable_xgboost_gpu(model_params, *X_train.shape)
+    inference_context = nullcontext()
     if model_name == "tfm":
         device = "cuda" if torch.cuda.is_available() else "cpu"
         model_params["device"] = device
+        precision = model_params.pop("precision", None)
+        inference_context = torch.autocast(
+            device,
+            dtype={
+                None: torch.float32,
+                "fp32": torch.float32,
+                "fp16": torch.float16,
+                "bf16": torch.bfloat16,
+            }[precision],
+            enabled=device == "cuda" and precision in {"fp16", "bf16"},
+        )
 
         # create required tensor inputs, since preprocessing is skipped, X_train is still a pandas DataFrame
         X_train, y_train = _to_table_tensor(
@@ -251,14 +264,12 @@ def ml_task(
             X_test, None, categorical_features, numerical_features, task, device
         )
 
+    fit_kwargs = _fit_kwargs(model_name, model_params, X_val, y_val, random_state)
     model = build_ml_model(model_name, task, model_params, random_state=random_state)
-    model.fit(
-        X_train,
-        y_train,
-        **_fit_kwargs(model_name, model_params, X_val, y_val, random_state),
-    )
+    with inference_context:
+        model.fit(X_train, y_train, **fit_kwargs)
 
-    preds, pred_labels = _predict(model, X_test, y_test, task, target_info, model_name)
+        preds, pred_labels = _predict(model, X_test, y_test, task, target_info, model_name)
     if score_fns is None:
         return preds
     return score_ml_predictions(
@@ -438,7 +449,11 @@ def _fit_kwargs(model_name, model_params, X_val, y_val, random_state=0):
     if model_name == "tfm":
         generator = torch.Generator(model_params["device"])
         generator.manual_seed(random_state)
-        return {"num_estimators": 8, "generator": generator}
+        return {
+            "num_estimators": model_params.pop("num_estimators", 8),
+            "estimator_batch_size": model_params.pop("estimator_batch_size", 1),
+            "generator": generator,
+        }
     return {}
 
 
