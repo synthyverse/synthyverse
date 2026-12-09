@@ -21,7 +21,9 @@ from sklearn.metrics import (
 )
 from sklearn.model_selection import (
     KFold,
+    ShuffleSplit,
     StratifiedKFold,
+    StratifiedShuffleSplit,
     cross_val_score,
     train_test_split,
 )
@@ -200,14 +202,22 @@ def ml_task(
     model_params = {} if model_params is None else model_params.copy()
     if model_name == "tfm":
         max_context_rows = model_params.pop("max_context_rows", None)
+        context_indices = None
         if max_context_rows is not None and len(X_train) > max_context_rows:
-            X_train, _, y_train, _ = train_test_split(
-                X_train,
-                y_train,
+            num_estimators = model_params.get("num_estimators", 8)
+            splitter = (
+                StratifiedShuffleSplit
+                if task != "regression"
+                and y_train.value_counts().min() >= num_estimators
+                else ShuffleSplit
+            )(
+                n_splits=num_estimators,
                 train_size=max_context_rows,
                 random_state=random_state,
-                stratify=y_train if task != "regression" else None,
             )
+            context_indices = [
+                indices for indices, _ in splitter.split(X_train, y_train)
+            ]
 
     if task != "regression" and y_train.nunique() == 1:
         return _constant_classification_result(y_train, y_test, score_fns)
@@ -263,6 +273,12 @@ def ml_task(
         X_test, _ = _to_table_tensor(
             X_test, None, categorical_features, numerical_features, task, device
         )
+        if context_indices is not None:
+            context_indices = torch.as_tensor(np.stack(context_indices), device=device)
+            X_train, y_train = X_train[context_indices], y_train[context_indices]
+            X_test = X_test.unsqueeze(0).expand(len(context_indices), -1, -1)
+            # SDM infers the estimators from the leading context dimension.
+            model_params["num_estimators"] = None
 
     fit_kwargs = _fit_kwargs(model_name, model_params, X_val, y_val, random_state)
     model = build_ml_model(model_name, task, model_params, random_state=random_state)
