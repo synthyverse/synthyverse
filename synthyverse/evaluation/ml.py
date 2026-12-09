@@ -52,7 +52,7 @@ SCORE_ALIASES = {
     "root_mean_squared_error": "rmse",
 }
 
-XGBOOST_GPU_MIN_ELEMENTS = 5_000_000
+XGBOOST_GPU_MIN_ELEMENTS = 1_000_000
 
 
 def split_validation(X, y, val_size: float, random_state: int, stratify: bool = True):
@@ -244,8 +244,12 @@ def ml_task(
         model_params["device"] = device
 
         # create required tensor inputs, since preprocessing is skipped, X_train is still a pandas DataFrame
-        X_train, y_train = _to_table_tensor(X_train, y_train, categorical_features, numerical_features, task, device)
-        X_test, _ = _to_table_tensor(X_test, None, categorical_features, numerical_features, task, device)
+        X_train, y_train = _to_table_tensor(
+            X_train, y_train, categorical_features, numerical_features, task, device
+        )
+        X_test, _ = _to_table_tensor(
+            X_test, None, categorical_features, numerical_features, task, device
+        )
 
     model = build_ml_model(model_name, task, model_params, random_state=random_state)
     model.fit(
@@ -254,9 +258,7 @@ def ml_task(
         **_fit_kwargs(model_name, model_params, X_val, y_val, random_state),
     )
 
-    preds, pred_labels = _predict(
-        model, X_test, y_test, task, target_info, model_name
-    )
+    preds, pred_labels = _predict(model, X_test, y_test, task, target_info, model_name)
     if score_fns is None:
         return preds
     return score_ml_predictions(
@@ -415,6 +417,7 @@ def _transform_target(y_train, y_test, y_val, task, target):
         target["score_encoder"].transform(y_test),
         None if y_val is None else target["model_encoder"].transform(y_val),
     )
+
 
 def _to_table_tensor(X, y, categorical_features, numerical_features, task, device):
     stypes = {c: "categorical" for c in categorical_features} | {
@@ -681,7 +684,9 @@ def build_ml_model(
     defaults.update(model_params)
     model = model(**defaults)
     if task == "regression" and model_name in ["linearregression", "svm"]:
-        model = TransformedTargetRegressor(regressor=model, transformer=StandardScaler())
+        model = TransformedTargetRegressor(
+            regressor=model, transformer=StandardScaler()
+        )
     return model
 
 
