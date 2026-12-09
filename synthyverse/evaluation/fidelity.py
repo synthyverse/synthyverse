@@ -1956,17 +1956,23 @@ class DomainConstraint(BaseMetric):
         random_state (int): Random seed for reproducibility. Default: 0.
 
     Outputs:
-        Per-constraint ``_confidence``, ``_lhs_support``, ``_lhs_coverage`` and
-        ``_n_violations`` for each supplied dataset. Confidence is the fraction
+        Per-constraint ``confidence``, ``lhs_support``, ``lhs_coverage`` and
+        ``n_violations`` for each supplied dataset. Confidence is the fraction
         of evaluated LHS rows satisfying the RHS; it is NaN when no rows can
         be evaluated. Coverage is LHS support divided by the dataset's row
         count. Wildcard RHS mappings are learned once from X and used for
         all datasets, including X_test. Ties use the first pandas mode.
         Missing values participate in wildcard groups and RHS modes.
-        ``_known_lhs_coverage`` is the fraction of applicable rows whose LHS
+        ``known_lhs_coverage`` is the fraction of applicable rows whose LHS
         values occur in training. Unseen LHS values are excluded from both
         confidence and violation counts, but included in LHS support.
-        Rule keys use JSON and are independent of rule and LHS condition order.
+        Score keys use dot-separated tokens, datasets and score names,
+        e.g. ``domainconstraint.c0.syn.confidence``.
+        ``domainconstraint.constraints`` maps each token to its canonical JSON
+        constraint string. Tokens follow sorted unique constraint strings and
+        are independent of rule and LHS condition order. Across different
+        constraint sets, align scores by their mapped strings before averaging;
+        the same token can refer to different constraints.
 
     Example:
         >>> import pandas as pd
@@ -2013,14 +2019,19 @@ class DomainConstraint(BaseMetric):
         X_test: pd.DataFrame = None,
         discrete_features: list = None,
     ):
-        result = {}
-        for constraint in self.constraint_list:
-            if any(value is None and op not in ("==", "isna") for _, op, value in constraint["lhs"] + [constraint["rhs"]]):
-                raise ValueError("None requires the '==' or 'isna' operator.")
-            constraint_key = json.dumps(
+        constraints = {
+            json.dumps(
                 {"lhs": sorted(constraint["lhs"], key=json.dumps), "rhs": constraint["rhs"]},
                 sort_keys=True,
-            )
+            ): constraint
+            for constraint in self.constraint_list
+        }
+        result = {f"{self.name}.constraints": {}}
+        for i, (constraint_key, constraint) in enumerate(sorted(constraints.items())):
+            if any(value is None and op not in ("==", "isna") for _, op, value in constraint["lhs"] + [constraint["rhs"]]):
+                raise ValueError("None requires the '==' or 'isna' operator.")
+            token = f"c{i}"
+            result[f"{self.name}.constraints"][token] = constraint_key
             rhs_column, rhs_op, rhs_value = constraint["rhs"]
             rhs_wildcard = rhs_op == "==" and rhs_value is None
             groups = [col for col, op, value in constraint["lhs"] if op == "==" and value is None]
@@ -2034,9 +2045,9 @@ class DomainConstraint(BaseMetric):
                 if table is None:
                     continue
                 subset = self._matching_rows(table, constraint)
-                key = f"{self.name}.{constraint_key}_{name}"
-                result[f"{key}_lhs_support"] = len(subset)
-                result[f"{key}_lhs_coverage"] = len(subset) / len(table)
+                key = f"{self.name}.{token}.{name}"
+                result[f"{key}.lhs_support"] = len(subset)
+                result[f"{key}.lhs_coverage"] = len(subset) / len(table)
                 if rhs_wildcard:
                     if groups:
                         lhs_values = subset.set_index(groups).index
@@ -2047,11 +2058,11 @@ class DomainConstraint(BaseMetric):
                         expected = reference.iloc[0] if not reference.empty else None
                     actual = subset.loc[known, rhs_column]
                     valid = actual.eq(expected).fillna(False) | (actual.isna() & pd.isna(expected))
-                    result[f"{key}_known_lhs_coverage"] = float(pd.Series(known).mean())
+                    result[f"{key}.known_lhs_coverage"] = float(pd.Series(known).mean())
                 else:
                     valid = self._compare(subset, constraint["rhs"])
-                result[f"{key}_confidence"] = float(valid.mean())
-                result[f"{key}_n_violations"] = int((~valid).sum())
+                result[f"{key}.confidence"] = float(valid.mean())
+                result[f"{key}.n_violations"] = int((~valid).sum())
         return result
 
     def _compare(self, table, condition):
