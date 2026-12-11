@@ -45,7 +45,15 @@ def validate_c2st(
             syn = self.generate(len(X), random_state=state)
             if len(syn) == 1:
                 return float("inf")
-            score = ClassifierTwoSampleTest(nfold=nfolds, random_state=state).evaluate(
+            score = ClassifierTwoSampleTest(
+                nfold=nfolds,
+                random_state=state,
+                model_params={
+                    "device": "cpu",
+                    "n_estimators": 500,
+                    "early_stopping_rounds": 30,
+                },
+            ).evaluate(
                 X.reset_index(drop=True), syn, discrete_features=self.discrete_features
             )["c2st.auc"]
             result += abs(score - 0.5)
