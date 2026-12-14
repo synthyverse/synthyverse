@@ -336,6 +336,8 @@ class TabularSchema:
         x = X.copy()
         for col, precision in self.precision.items():
             if col in x.columns and pd.api.types.is_numeric_dtype(x[col]):
+                if pd.api.types.is_float_dtype(x[col]) and x[col].dtype.itemsize < 8:
+                    x[col] = x[col].astype("float64")
                 x[col] = x[col].round(precision)
         return x
 
