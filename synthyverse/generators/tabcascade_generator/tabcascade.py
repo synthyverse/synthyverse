@@ -603,7 +603,7 @@ class TabCascadeGenerator(BaseGenerator):
 
     def _generate(self, n: int):
         x_cat, x_num = self._sample_tabcascade(n)
-        x_num = self.quantile_encoder.inverse_transform(x_num)
+        x_num = self.quantile_encoder.inverse_transform(x_num.astype(np.float64))
         frames = []
         if self.model_discrete_features:
             frames.append(
