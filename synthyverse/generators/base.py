@@ -336,9 +336,15 @@ class TabularSchema:
         x = X.copy()
         for col, precision in self.precision.items():
             if col in x.columns and pd.api.types.is_numeric_dtype(x[col]):
-                if pd.api.types.is_float_dtype(x[col]) and x[col].dtype.itemsize < 8:
-                    x[col] = x[col].astype("float64")
-                x[col] = x[col].round(precision)
+                with np.errstate(over="ignore", invalid="ignore"):
+                    rounded = x[col].round(precision)
+                    overflow = np.isfinite(x[col]) & ~np.isfinite(rounded)
+                    # if num overflow issues, try upcasting
+                    if pd.api.types.is_float_dtype(x[col]) and overflow.any():
+                        values = x.loc[overflow, col].astype("float64")
+                        rounded = rounded.astype("float64")
+                        rounded.loc[overflow] = values.round(precision)
+                x[col] = rounded
         return x
 
     def restore(self, X: pd.DataFrame) -> pd.DataFrame:
