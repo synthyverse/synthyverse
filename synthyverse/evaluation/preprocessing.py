@@ -102,6 +102,8 @@ def bin_numerical_columns(
     n_bins: int,
     skip_constant: bool = False,
     fit_data: pd.DataFrame = None,
+    random_state: int = 0,
+    bin_strategy: str = "uniform",
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     real_binned = real.copy()
     syn_binned = syn.copy()
@@ -117,7 +119,13 @@ def bin_numerical_columns(
         if not columns:
             return real_binned, syn_binned
 
-    discretizer = KBinsDiscretizer(n_bins=n_bins, encode="ordinal", strategy="uniform")
+    discretizer = KBinsDiscretizer(
+        n_bins=n_bins,
+        encode="ordinal",
+        strategy=bin_strategy,
+        random_state=random_state,
+        subsample=None,
+    )
     discretizer.fit(fit_data[columns])
     real_binned[columns] = discretizer.transform(real[columns])
     syn_binned[columns] = discretizer.transform(syn[columns])

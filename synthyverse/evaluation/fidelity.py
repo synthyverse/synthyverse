@@ -710,6 +710,7 @@ class ShapeTrend(BaseMetric):
                 sd,
                 numerical_features,
                 self.n_bins_numerical,
+                random_state=self.random_state,
             )
 
         trend_scores = []
@@ -898,6 +899,7 @@ class Marginals(BaseMetric):
                 min(len(bin_reference), self.n_bins_numerical),
                 skip_constant=True,
                 fit_data=bin_reference,
+                random_state=self.random_state,
             )
 
         def score_column(real_values, syn_values, binned_real, binned_syn, distances):
@@ -1631,6 +1633,7 @@ class ARM(BaseMetric):
                     sd,
                     numerical_features,
                     n_bins,
+                    random_state=self.random_state,
                 )
             else:
                 rd[numerical_features] = 0
@@ -1784,12 +1787,13 @@ class NMI(BaseMetric):
     weighted by ``abs(NMI_real + NMI_synthetic)`` and weights are normalized to
     sum to 1.
 
-    Numerical features are discretized into equal-width bins before computing
+    Numerical features are discretized into quantile bins by default before computing
     NMI. Higher scores indicate better preservation of feature dependencies.
 
     Args:
-        n_bins_numerical (int): Number of equal-width bins used when discretizing
+        n_bins_numerical (int): Number of bins used when discretizing
             numerical features. Must be >= 2. Default: 20.
+        bin_strategy (str): KBinsDiscretizer strategy. Default: "quantile".
         random_state (int): Random seed for reproducibility. Default: 0.
         n_jobs (int): Number of joblib workers for scoring feature pairs. The
             default of 1 runs serially. Negative values follow joblib
@@ -1826,8 +1830,10 @@ class NMI(BaseMetric):
         n_bins_numerical: int = 20,
         random_state: int = 0,
         n_jobs: int = 1,
+        bin_strategy: str = "quantile",
     ):
         super().__init__(random_state=random_state)
+        self.bin_strategy = bin_strategy
         self.n_bins_numerical = int(n_bins_numerical)
         if self.n_bins_numerical < 2:
             raise ValueError("n_bins_numerical must be >= 2")
@@ -1894,6 +1900,8 @@ class NMI(BaseMetric):
                 numerical_features,
                 min(len(bin_reference), self.n_bins_numerical),
                 fit_data=bin_reference,
+                random_state=self.random_state,
+                bin_strategy=self.bin_strategy,
             )
 
         return self._encode_columns(real), self._encode_columns(syn)
