@@ -95,6 +95,108 @@ class GowerLikePreprocessor:
             raise ValueError("GowerLikePreprocessor must be fitted before transform.")
 
 
+class AtomBinner:
+    """Bin one numeric column into at most ``k`` codes, giving point masses their own bins.
+
+    ``fit`` learns, from the reference data, the atom values (each gets its own bin) and the
+    quantile edges of the remaining rows. ``transform`` applies exactly that partition to any
+    data, so two tables binned with the same fitted object are directly comparable.
+
+    Fitting rules (on the non-missing values; if missing values occur, one of the ``k`` slots is
+    reserved for them):
+
+    - At most ``k`` distinct values: every value is an atom.
+    - Otherwise every value holding at least 1/k of the rows is an atom. The remaining rows are
+      split into ``max(1, min(k - n_atoms, n_unique_rest, round(share_rest * k)))`` quantile bins
+      (duplicate edges dropped); the outer bins are open-ended, so values outside the fitted range
+      fall into the end bins.
+
+    Codes: 0 is missing. The other codes are ordered by the median of the fitted values in each
+    bin, so they increase with value and can be used as ordinal inputs. A remainder bin without
+    fitted rows (when every fitted value is an atom) collects values never seen in the fitted
+    data and is ordered last. ``n_codes_`` counts all codes including these two, so it can exceed
+    ``k``; at most ``k`` codes are occupied on the fitted data.
+
+    Args:
+        k (int): Maximum number of codes on the fitted data, missing included. Default: 10.
+        atol (float): Absolute tolerance for matching a value to an atom. Default: 0.0 (exact).
+    """
+
+    def __init__(self, k: int = 10, atol: float = 0.0):
+        self.k, self.atol = k, atol
+
+    def fit(self, x: pd.Series) -> "AtomBinner":
+        """Learn the atoms, the remainder bin edges and the code order from ``x``.
+
+        Args:
+            x (pd.Series): Reference values of one numeric column.
+
+        Returns:
+            AtomBinner: The fitted binner.
+        """
+        v = x.dropna().to_numpy(dtype=float)
+        k = self.k - 1 if len(v) < len(x) else self.k
+        vals, counts = np.unique(v, return_counts=True)
+        if len(vals) <= k:
+            self.atoms_, self.inner_edges_ = vals, np.empty(0)
+            return self._order_codes(x)
+        self.atoms_ = vals[counts / len(v) >= 1.0 / k]
+        rest = v[~np.isin(v, self.atoms_)]
+        q = max(1, min(k - len(self.atoms_), len(np.unique(rest)), round(len(rest) / len(v) * k)))
+        edges = np.unique(np.quantile(rest, np.linspace(0, 1, q + 1)))
+        self.inner_edges_ = edges[1:-1]
+        return self._order_codes(x)
+
+    def _order_codes(self, x: pd.Series) -> "AtomBinner":
+        """Renumber the bins by the median of their fitted values, so codes increase with value."""
+        self.remap_ = None
+        raw = self._raw_codes(x)
+        v = x.to_numpy(dtype=float, na_value=np.nan)
+        med = np.full(self.n_codes_, np.inf)
+        for c in np.unique(raw[raw > 0]):
+            med[c] = np.median(v[raw == c])
+        order = np.argsort(med[1:], kind="stable") + 1
+        self.remap_ = np.zeros(self.n_codes_, dtype=int)
+        self.remap_[order] = np.arange(1, self.n_codes_)
+        return self
+
+    def transform(self, x: pd.Series) -> np.ndarray:
+        """Map values to the fitted codes.
+
+        Args:
+            x (pd.Series): Values of the same column, e.g. real or synthetic data.
+
+        Returns:
+            np.ndarray: Integer codes, 0 for missing values.
+        """
+        return self.remap_[self._raw_codes(x)]
+
+    def fit_transform(self, x: pd.Series) -> np.ndarray:
+        """Fit on ``x`` and return its codes.
+
+        Args:
+            x (pd.Series): Reference values of one numeric column.
+
+        Returns:
+            np.ndarray: Integer codes, 0 for missing values.
+        """
+        return self.fit(x).transform(x)
+
+    def _raw_codes(self, x: pd.Series) -> np.ndarray:
+        v = x.to_numpy(dtype=float, na_value=np.nan)
+        codes = np.zeros(len(v), dtype=int)
+        ok = ~np.isnan(v)
+        codes[ok] = 1 + len(self.atoms_) + np.searchsorted(self.inner_edges_, v[ok], side="right")
+        for i, a in enumerate(self.atoms_):
+            codes[ok & np.isclose(v, a, rtol=0.0, atol=self.atol)] = 1 + i
+        return codes
+
+    @property
+    def n_codes_(self) -> int:
+        """Number of codes: missing, atoms, and remainder bins."""
+        return 1 + len(self.atoms_) + len(self.inner_edges_) + 1
+
+
 def bin_numerical_columns(
     real: pd.DataFrame,
     syn: pd.DataFrame,
@@ -105,6 +207,24 @@ def bin_numerical_columns(
     random_state: int = 0,
     bin_strategy: str = "uniform",
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Discretize numerical columns of real and synthetic data with bins fitted on ``fit_data``.
+
+    Args:
+        real (pd.DataFrame): Real data.
+        syn (pd.DataFrame): Synthetic data.
+        columns (list): Numerical columns to bin.
+        n_bins (int): Number of bins (maximum number of codes for "atom_quantile").
+        skip_constant (bool): Leave columns that are constant in ``fit_data`` unbinned.
+        fit_data (pd.DataFrame): Data the bins are fitted on. Default: ``real``.
+        random_state (int): Seed for KBinsDiscretizer (unused by "atom_quantile").
+        bin_strategy (str): "uniform" or "quantile" (sklearn KBinsDiscretizer, no subsampling,
+            ordinal codes from 0), or "atom_quantile" (:class:`AtomBinner` per column: values
+            holding at least 1/n_bins of the rows get their own bin, the rest is quantile-binned;
+            code 0 is reserved for missing values). Default: "uniform".
+
+    Returns:
+        tuple[pd.DataFrame, pd.DataFrame]: Copies of ``real`` and ``syn`` with binned columns.
+    """
     real_binned = real.copy()
     syn_binned = syn.copy()
     fit_data = real if fit_data is None else fit_data
@@ -118,6 +238,13 @@ def bin_numerical_columns(
         ]
         if not columns:
             return real_binned, syn_binned
+
+    if bin_strategy == "atom_quantile":
+        for col in columns:
+            binner = AtomBinner(k=n_bins).fit(fit_data[col])
+            real_binned[col] = binner.transform(real[col])
+            syn_binned[col] = binner.transform(syn[col])
+        return real_binned, syn_binned
 
     discretizer = KBinsDiscretizer(
         n_bins=n_bins,
