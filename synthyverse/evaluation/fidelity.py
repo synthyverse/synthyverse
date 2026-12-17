@@ -1793,7 +1793,9 @@ class NMI(BaseMetric):
     Args:
         n_bins_numerical (int): Number of bins used when discretizing
             numerical features. Must be >= 2. Default: 20.
-        bin_strategy (str): KBinsDiscretizer strategy. Default: "quantile".
+        bin_strategy (str): "uniform" or "quantile" (KBinsDiscretizer), or
+            "atom_quantile" (point masses get their own bins, the rest is
+            quantile-binned; see ``bin_numerical_columns``). Default: "quantile".
         random_state (int): Random seed for reproducibility. Default: 0.
         n_jobs (int): Number of joblib workers for scoring feature pairs. The
             default of 1 runs serially. Negative values follow joblib
