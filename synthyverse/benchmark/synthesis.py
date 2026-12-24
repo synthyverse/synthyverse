@@ -999,13 +999,15 @@ def _json_safe(value: Any) -> Any:
     return None if pd.isna(value) else value
 
 
-def flatten_metrics(metrics: Any, prefix: str = "") -> Iterable[tuple[str, Any]]:
+def flatten_metrics(
+    metrics: Any, prefix: str = "", csv_safe: bool = True
+) -> Iterable[tuple[str, Any]]:
     if isinstance(metrics, dict):
         for name, value in metrics.items():
             metric_name = f"{prefix}.{name}" if prefix else str(name)
-            yield from flatten_metrics(value, metric_name)
+            yield from flatten_metrics(value, metric_name, csv_safe)
     else:
-        yield prefix, make_csv_safe(metrics)
+        yield prefix, make_csv_safe(metrics) if csv_safe else _json_safe(metrics)
 
 
 class BenchmarkTimeoutError(TimeoutError):
