@@ -1,42 +1,33 @@
-# Installation
-Install synthyverse from PyPI:
+# Getting Started
+
+## Installation
+
+Install synthyverse with Python 3.12 or later:
 
 ```bash
 pip install synthyverse
 ```
 
-The base install is MIT licensed and excludes CTGAN-backed functionality.
-Install the optional CTGAN extra only when you need `CTGANGenerator` or
-`TVAEGenerator`:
+Optional extras:
 
-```bash
-pip install "synthyverse[ctgan]"
-```
+- `pip install "synthyverse[ctgan]"` adds `CTGANGenerator` and `TVAEGenerator`.
+- `pip install "synthyverse[tabpfn]"` adds `TabPFNGenerator`.
 
-The `ctgan` dependency is distributed under the Business Source License. Review
-that license before using the CTGAN or TVAE generators.
-
-For local development from a clone:
-
-```bash
-pip install -e .
-```
+See [Licensing](licensing.md) for dependency license details.
 
 ## First Synthetic Dataset
 
-The high-level `SynthyverseGenerator` wrapper combines shared preprocessing with a low-level generator.
+Import a generator (such as `ARFGenerator`) to immediately start training tabular generative models and generate synthetic data:
 
 ```python
-from synthyverse.generators import SynthyverseGenerator
+import pandas as pd
+from synthyverse.generators import ARFGenerator
 
-generator = SynthyverseGenerator(
-    "univariate",
-    missing_imputation_method="median",
-    random_state=42,
-)
+X = pd.read_csv("data.csv")
 
+generator = ARFGenerator(random_state=42)
 generator.fit(X, discrete_features=["category", "target"])
 X_syn = generator.generate(1000)
 ```
 
-For manual preprocessing, direct generator usage, evaluation metrics, and benchmarking examples, continue to the in-depth usage guide.
+Replace `discrete_features` with your categorical/ordinal column names (including the target column if it is ordinal). All other columns should be numerical.

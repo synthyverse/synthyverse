@@ -16,11 +16,13 @@ For detailed examples of low-level generators, preprocessing, persistence, and w
    generators/ctgan
    generators/cdtd
    generators/tabargn
+   generators/tabbyflow
    generators/forestdiffusion
    generators/smote
    generators/tabddpm
    generators/tabcascade
    generators/tabdiff
+   generators/tabpfn
    generators/tabsyn
    generators/tvae
    generators/univariate

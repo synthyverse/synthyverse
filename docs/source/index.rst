@@ -1,14 +1,10 @@
-Welcome to synthyverse's documentation!
-=========================================
+synthyverse
+===========
 
-**synthyverse** is an extensive ecosystem for synthetic data generation and evaluation in Python.
+Generate and evaluate synthetic tabular data in Python.
 
-The synthyverse provides:
-
-* **Low-level APIs** - Use preprocessing, generators, and metrics directly when you need explicit control.
-* **High-level wrappers** - Use ``SynthyverseGenerator``, ``TabularMetricEvaluator``, and ``TabularSynthesisBenchmark`` for common end-to-end workflows.
-* **Shared preprocessing** - Reuse schema restoration, missing-value handling, and constraints across generators.
-* **Benchmarking** - Train, sample, evaluate, and save repeatable tabular synthesis runs.
+Start with an ARF example in :doc:`getting_started`, explore common workflows in
+:doc:`in_depth_usage`, or browse the API reference for individual components.
 
 Quick Start
 -----------
