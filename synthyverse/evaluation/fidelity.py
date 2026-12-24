@@ -1976,12 +1976,13 @@ class DomainConstraint(BaseMetric):
         ``known_lhs_coverage`` is the fraction of applicable rows whose LHS
         values occur in training. Unseen LHS values are excluded from both
         confidence and violation counts, but included in LHS support.
-        Score keys use dot-separated tokens, datasets and score names,
-        e.g. ``domainconstraint.c1.syn.confidence``. Tokens follow input order:
-        c1 refers to constraint_list[0], c2 to constraint_list[1], and so on.
-        Duplicate rules retain their own positions. Constraint strings are
-        not included in the results; retain the input list to interpret tokens.
-        Tokens are comparable only when the ordered constraint lists match.
+        ``domainconstraint.<dataset>.<score>.constraints`` contains a list of
+        scores in constraint_list order, including duplicate rules. Dataset
+        names are ``real``, ``syn`` and, when supplied, ``test``. Each list has
+        matching ``.mean`` and ``.median`` summaries over defined scores.
+        Undefined confidence values and known_lhs_coverage for rules without
+        a wildcard RHS are NaN; summaries exclude NaN and are NaN when no
+        scores are defined. Retain the input list to interpret list positions.
 
     Example:
         >>> import pandas as pd
@@ -2029,10 +2030,9 @@ class DomainConstraint(BaseMetric):
         discrete_features: list = None,
     ):
         result = {}
-        for i, constraint in enumerate(self.constraint_list, start=1):
+        for constraint in self.constraint_list:
             if any(value is None and op not in ("==", "isna") for _, op, value in constraint["lhs"] + [constraint["rhs"]]):
                 raise ValueError("None requires the '==' or 'isna' operator.")
-            token = f"c{i}"
             rhs_column, rhs_op, rhs_value = constraint["rhs"]
             rhs_wildcard = rhs_op == "==" and rhs_value is None
             groups = [col for col, op, value in constraint["lhs"] if op == "==" and value is None]
@@ -2046,9 +2046,11 @@ class DomainConstraint(BaseMetric):
                 if table is None:
                     continue
                 subset = self._matching_rows(table, constraint)
-                key = f"{self.name}.{token}.{name}"
-                result[f"{key}.lhs_support"] = len(subset)
-                result[f"{key}.lhs_coverage"] = len(subset) / len(table)
+                scores = {
+                    "lhs_support": len(subset),
+                    "lhs_coverage": len(subset) / len(table),
+                    "known_lhs_coverage": np.nan,
+                }
                 if rhs_wildcard:
                     if groups:
                         lhs_values = subset.set_index(groups).index
@@ -2059,12 +2061,20 @@ class DomainConstraint(BaseMetric):
                         expected = reference.iloc[0] if not reference.empty else None
                     actual = subset.loc[known, rhs_column]
                     valid = actual.eq(expected).fillna(False) | (actual.isna() & pd.isna(expected))
-                    result[f"{key}.known_lhs_coverage"] = float(pd.Series(known).mean())
+                    scores["known_lhs_coverage"] = float(pd.Series(known).mean())
                 else:
                     valid = self._compare(subset, constraint["rhs"])
-                result[f"{key}.confidence"] = float(valid.mean())
-                result[f"{key}.n_violations"] = int((~valid).sum())
-        return result
+                scores["confidence"] = float(valid.mean())
+                scores["n_violations"] = int((~valid).sum())
+                for score, value in scores.items():
+                    result.setdefault(f"{self.name}.{name}.{score}", []).append(value)
+
+        summaries = {}
+        for key, values in result.items():
+            summaries[f"{key}.constraints"] = values
+            summaries[f"{key}.mean"] = float(pd.Series(values).mean())
+            summaries[f"{key}.median"] = float(pd.Series(values).median())
+        return summaries
 
     def _compare(self, table, condition):
         column, op, value = condition
